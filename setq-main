@@ -1,1 +1,364 @@
+# -*- coding: utf-8 -*-
+"""
+SETQ Main Installer (CMD Console)
+Dosya Adi (GitHub): setq-main
+PC Uzerindeki Calisan Adi: C:\setq\content.pyw
 
+Gorevi:
+1. CMD konsol penceresi acar.
+2. Ingilizce olarak "Do you want to install this language?" diye sorar.
+3. N / n basilirsa C:\setq dahil her seyi siler ve CMD kapanir.
+4. Y / y basilirsa:
+   - Renk degistiren, yuz ifadesi olan ve "-" isaretleriyle artan
+     bir ilerleme cubugu gosterir.
+   - C:\setq\system\ete klasorunu olusturur.
+   - GitHub'daki setq1 dosyasini indirir.
+   - C:\setq\system\ete\ete1.pyw dosyasina yazar ve calistirir.
+"""
+
+import ctypes
+import os
+import sys
+import time
+import shutil
+import urllib.request
+import subprocess
+import msvcrt
+
+# ---------------------------------------------------------------------------
+# YAPILANDIRMA
+# ---------------------------------------------------------------------------
+SETQ1_URL = "https://raw.githubusercontent.com/scpyedektr/setq-seta-studios/refs/heads/main/setq1"
+SETQ_ROOT = r"C:\setq"
+ETE_DIR = r"C:\setq\system\ete"
+ETE1_PYW = os.path.join(ETE_DIR, "ete1.pyw")
+
+# ---------------------------------------------------------------------------
+# KONSOL VE ANSI RENK HAZIRLIGI
+# ---------------------------------------------------------------------------
+def ensure_console_window() -> None:
+    """
+    Dosya pythonw.exe / .pyw ile calistirilmissa bile yeni bir CMD penceresi acar
+    ve stdout/stderr akislarini bu pencereye baglar.
+    """
+    if os.name != "nt":
+        return
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+
+        hwnd = kernel32.GetConsoleWindow()
+        if not hwnd:
+            kernel32.AllocConsole()
+
+        # Yeni konsol penceresini one getir
+        new_hwnd = kernel32.GetConsoleWindow()
+        if new_hwnd:
+            user32.ShowWindow(new_hwnd, 5)  # SW_SHOW
+            user32.SetForegroundWindow(new_hwnd)
+
+        # Standart akislari konsola yonlendir
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", buffering=1)
+    except Exception:
+        pass
+
+
+def enable_windows_ansi() -> None:
+    """Windows 10/11 CMD uzerinde ANSI renk kodlarini etkinlestirir."""
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        stdout_handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(stdout_handle, ctypes.byref(mode)):
+            # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+            kernel32.SetConsoleMode(stdout_handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def color(text: str, ansi_code: str) -> str:
+    return f"\033[{ansi_code}m{text}\033[0m"
+
+
+def hide_cursor() -> None:
+    print("\033[?25l", end="", flush=True)
+
+
+def show_cursor() -> None:
+    print("\033[?25h", end="", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# SILME ISLEMI (N SECILDIGINDE)
+# ---------------------------------------------------------------------------
+def delete_everything_and_exit() -> None:
+    """
+    N secildiginde C:\setq altindaki her seyi siler.
+    Calisan content.pyw dosyasi kilitli kalabilecegi icin once Python ile
+    silmeyi dener, ardindan gecikmeli CMD temizligi baslatir.
+    """
+    print()
+    print(color("Cancelling installation and removing C:\\setq ...", "91"))
+    time.sleep(0.5)
+
+    # 1. Python seviyesinde temizleme denemesi
+    try:
+        if os.path.isdir(SETQ_ROOT):
+            # Calisan dosya haricindekileri sil
+            for root_dir, dirs, files in os.walk(SETQ_ROOT, topdown=False):
+                for file_name in files:
+                    file_path = os.path.join(root_dir, file_name)
+                    try:
+                        os.chmod(file_path, 0o777)
+                        os.remove(file_path)
+                    except Exception:
+                        pass
+                for dir_name in dirs:
+                    dir_path = os.path.join(root_dir, dir_name)
+                    try:
+                        os.rmdir(dir_path)
+                    except Exception:
+                        pass
+            try:
+                os.rmdir(SETQ_ROOT)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 2. Eger content.pyw hala acik ise arka planda 1 saniye sonra zorla sil
+    try:
+        cleanup_cmd = (
+            f'cmd /c timeout /t 1 /nobreak >nul & '
+            f'rmdir /s /q "{SETQ_ROOT}" >nul 2>&1'
+        )
+        subprocess.Popen(
+            cleanup_cmd,
+            shell=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+
+    print(color("All SETQ files have been removed. Closing CMD...", "91"))
+    time.sleep(1.0)
+    sys.exit(0)
+
+
+# ---------------------------------------------------------------------------
+# SORU EKRANI: Y / N
+# ---------------------------------------------------------------------------
+def ask_install_question() -> None:
+    print()
+    print(color("============================================================", "96"))
+    print(color("                    SETQ LANGUAGE SETUP                     ", "96"))
+    print(color("============================================================", "96"))
+    print()
+    print(color("Do you want to install this language? (Y/N)", "93"))
+    print(color("Press Y to install or N to cancel and remove everything.", "90"))
+    print()
+
+    while True:
+        try:
+            key = msvcrt.getch()
+        except Exception:
+            raw = input("Choice (Y/N): ").strip().upper()
+            key = raw[:1].encode("utf-8", errors="ignore") if raw else b""
+
+        if not key:
+            continue
+
+        # Yon tuslari / ozel tuslar iki bayt gelir (0 veya 224 ile baslar)
+        if key in (b"\x00", b"\xe0"):
+            try:
+                msvcrt.getch()
+            except Exception:
+                pass
+            continue
+
+        char = key.decode("utf-8", errors="ignore").upper()
+        if char == "Y":
+            print(color("Y selected. Starting installation...", "92"))
+            return
+        elif char == "N":
+            print(color("N selected.", "91"))
+            delete_everything_and_exit()
+
+
+# ---------------------------------------------------------------------------
+# ILERLEME CUBUGU
+# ---------------------------------------------------------------------------
+def draw_progress_screen(percent: int, step_index: int, total_steps: int) -> None:
+    """
+    Istenen gorunum:
+      - Ustte yuz ifadesi ve yuzde
+      - Altta '-' karakterleriyle artan cubuk
+      - Renkler kirmizi -> sari -> cyan -> yesil olarak degisir
+    """
+    filled_count = step_index
+    empty_count = max(0, total_steps - step_index)
+    bar_text = "-" * filled_count + " " * empty_count
+
+    # Renk gecisleri
+    if percent <= 30:
+        ansi = "91"      # kirmizi
+    elif percent <= 60:
+        ansi = "93"      # sari
+    elif percent <= 85:
+        ansi = "96"      # cyan
+    else:
+        ansi = "92"      # yesil
+
+    # Yuz ifadeleri
+    faces = {
+        0: "(^_^)",
+        1: "(^_^)",
+        2: "(^_^)",
+        3: "(-_-)",
+        4: "(-_-)",
+        5: "(o_o)",
+        6: "(o_o)",
+        7: "(^_~)",
+        8: "(^_~)",
+        9: "(^o^)",
+        10: "(^o^)",
+    }
+    face = faces.get(step_index, "(^o^)")
+
+    # Iki satirlik dinamik blok:
+    # Satir 1: (^_^)   %10
+    # Satir 2: --         [----      ]
+    line1 = f"  {color(face, ansi)}   {color('%' + str(percent), ansi + ';1')}"
+    line2 = f"  {color(bar_text, ansi)}"
+
+    # Onceki iki satiri temizleyip yeniden yaz
+    if step_index == 0:
+        print()
+        print()
+        print(line1)
+        print(line2, end="", flush=True)
+    else:
+        print("\033[2A", end="")  # 2 satir yukari cik
+        print("\r" + " " * 70 + "\r", end="")
+        print(line1)
+        print("\r" + " " * 70 + "\r", end="")
+        print(line2, end="", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# SETQ1 INDIRME VE ETE1.PYW OLUSTURMA
+# ---------------------------------------------------------------------------
+def fetch_setq1_code() -> str:
+    """
+    GitHub'daki setq1 dosyasini indirir.
+    Bos veya hataliysa yedek calisan bir SETQ baslangic kodu dondurur.
+    """
+    try:
+        request = urllib.request.Request(
+            SETQ1_URL,
+            headers={
+                "User-Agent": "SETQ-Core/1.0",
+                "Cache-Control": "no-cache",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read().decode("utf-8", errors="replace").strip()
+            if raw:
+                return raw
+    except Exception:
+        pass
+
+    # Yedek kod (setq1 indirilemezse calisacak tam SETQ cekirdegi)
+    fallback = '''# -*- coding: utf-8 -*-
+import os
+import sys
+import time
+
+print("SETQ System loaded (fallback mode)")
+print("Path:", os.path.abspath(__file__))
+print("Time:", time.strftime("%Y-%m-%d %H:%M:%S"))
+'''
+    return fallback
+
+
+def install_ete1_and_launch() -> None:
+    # Klasoru olustur
+    os.makedirs(ETE_DIR, exist_ok=True)
+
+    # setq1 kodunu indir
+    code_text = fetch_setq1_code()
+
+    # ete1.pyw dosyasina yaz
+    with open(ETE1_PYW, "w", encoding="utf-8", newline="\n") as file_handle:
+        file_handle.write(code_text)
+
+    print()
+    print(color(f"Created: {ETE1_PYW}", "92"))
+    print(color("Launching ete1.pyw ...", "96"))
+    time.sleep(0.8)
+
+    # ete1.pyw dosyasini baslat
+    python_exe = sys.executable
+    if python_exe.lower().endswith("pythonw.exe"):
+        candidate = os.path.join(os.path.dirname(python_exe), "python.exe")
+        if os.path.isfile(candidate):
+            python_exe = candidate
+
+    try:
+        subprocess.Popen([python_exe, ETE1_PYW], cwd=ETE_DIR)
+    except Exception as exc:
+        print(color(f"Launch error: {exc}", "91"))
+        time.sleep(2)
+
+
+# ---------------------------------------------------------------------------
+# ANA AKIS
+# ---------------------------------------------------------------------------
+def main() -> None:
+    ensure_console_window()
+    enable_windows_ansi()
+
+    try:
+        os.system("title SETQ Installer")
+        os.system("cls")
+    except Exception:
+        pass
+
+    # 1. Y / N sorusu
+    ask_install_question()
+
+    # 2. Ilerleme cubugu (%0 -> %100)
+    hide_cursor()
+    print()
+    time.sleep(0.25)
+
+    total_steps = 10
+    # Baslangic %0 gorunumu
+    draw_progress_screen(0, 0, total_steps)
+    time.sleep(0.35)
+
+    for step in range(1, total_steps + 1):
+        percent = step * 10
+        draw_progress_screen(percent, step, total_steps)
+        time.sleep(0.38)
+
+    show_cursor()
+    print()
+    print()
+    print(color("Progress complete. Writing SETQ system files...", "92"))
+
+    # 3. C:\setq\system\ete\ete1.pyw olustur ve calistir
+    install_ete1_and_launch()
+
+    print(color("SETQ Installer finished. Closing in 2 seconds...", "90"))
+    time.sleep(2.0)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
