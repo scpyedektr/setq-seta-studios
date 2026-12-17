@@ -496,4 +496,90 @@ def run_source(src, ev):
 
 def index_log_word(word):
     """--index <kelime> cagrildiginda ekrana yazar ve loga ekler."""
-    cprint(f
+    cprint(f"\n>>> SETQ INDEX: {word}\n", "92")
+    try:
+        os.makedirs(os.path.dirname(INDEX_LOG), exist_ok=True)
+        with open(INDEX_LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] index={word}\n")
+    except Exception:
+        pass
+    print(word)
+
+
+def main():
+    ensure_console()
+    enable_ansi()
+    try:
+        os.system("title SETQ Runtime - ete1.pyw")
+        os.system("cls")
+    except Exception:
+        pass
+
+    ensure_dirs()
+    write_demo()
+
+    # --index <kelime>
+    if "--index" in sys.argv:
+        i = sys.argv.index("--index")
+        if i + 1 < len(sys.argv):
+            index_log_word(sys.argv[i + 1])
+            return
+
+    # .setq dosyasi argumani
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("--"):
+        target = sys.argv[1]
+        if os.path.isfile(target):
+            cprint(f"[SETQ] Calistiriliyor: {target}", "96")
+            try:
+                with open(target, "r", encoding="utf-8") as f:
+                    src = f.read()
+                ev = Evaluator()
+                run_source(src, ev)
+            except Exception as exc:
+                cprint(f"[HATA] {exc}", "91")
+            return
+
+    # Normal: demo calistir + REPL
+    cprint(f"SETQ Runtime v{SETQ_VERSION}", "96")
+    cprint(f"Root: {SETQ_ROOT}", "90")
+    cprint(f"Python: {sys.version.split()[0]}", "90")
+    cprint(f"Platform: {platform.platform()}", "90")
+
+    ev = Evaluator()
+    cprint("\n[1/2] demo.setq calistiriliyor...", "93")
+    try:
+        run_source(DEMO_SETQ_CODE, ev)
+    except Exception as exc:
+        cprint(f"Demo hata: {exc}", "91")
+
+    # REPL
+    cprint("\n--- SETQ Interactive Console ---", "96")
+    cprint(":quit -> cikis, :file <yol> -> dosya calistir, :demo -> demo", "93")
+    while True:
+        try:
+            line = input("\033[92msetq>\033[0m ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(); break
+        if not line: continue
+        if line.lower() in (":quit", ":exit", "exit", "quit"): break
+        if line.lower() == ":demo":
+            try: run_source(DEMO_SETQ_CODE, ev)
+            except Exception as exc: cprint(f"Hata: {exc}", "91")
+            continue
+        if line.lower().startswith(":file "):
+            p = line[6:].strip().strip('"')
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    run_source(f.read(), ev)
+            except Exception as exc:
+                cprint(f"Hata: {exc}", "91")
+            continue
+        try:
+            r = run_source(line, ev)
+            if r is not None: cprint(f"=> {r}", "92")
+        except Exception as exc:
+            cprint(f"Hata: {type(exc).__name__}: {exc}", "91")
+
+
+if __name__ == "__main__":
+    main()
