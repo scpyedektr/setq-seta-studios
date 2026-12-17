@@ -1,1 +1,889 @@
+# -*- coding: utf-8 -*-
+"""
+SETQ Core Runtime / ete1.pyw
+Dosya Adi (GitHub): setq1
+PC Uzerindeki Calisan Adi: C:\setq\system\ete\ete1.pyw
 
+Bu dosya SETQ dil sisteminin cekirdek baslaticisidir:
+1. Konsol penceresini garanti eder (pythonw ile acilsa bile CMD acar).
+2. C:\setq calisma alanini ve gerekli sistem klasorlerini olusturur.
+3. SETQ mini yorumlayicisi (lexer, parser, evaluator, builtins) icerir.
+4. .setq uzantili ornek program dosyasi olusturur ve calistirir.
+5. ctypes uzerinden native DLL/LIB cagirma testi yapar.
+6. Etkilesimli SETQ komut satiri (REPL) baslatir.
+"""
+
+import ctypes
+import os
+import re
+import sys
+import math
+import time
+import json
+import platform
+import subprocess
+import urllib.request
+
+# ---------------------------------------------------------------------------
+# YAPILANDIRMA
+# ---------------------------------------------------------------------------
+SETQ_ROOT = r"C:\setq"
+SYSTEM_DIR = r"C:\setq\system"
+ETE_DIR = r"C:\setq\system\ete"
+WORKSPACE_DIR = r"C:\setq\workspace"
+CONFIG_PATH = r"C:\setq\system\config.json"
+DEMO_SETQ_PATH = r"C:\setq\workspace\demo.setq"
+REPORT_PATH = r"C:\setq\system\ete\ete1_report.txt"
+
+SETQ_VERSION = "0.1.0-alpha"
+SETQ_NAME = "SETQ Language Runtime"
+
+# ---------------------------------------------------------------------------
+# KONSOL YARDIMLARI
+# ---------------------------------------------------------------------------
+def ensure_console() -> None:
+    """pythonw.exe ile acildiysa CMD konsolu acar."""
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+
+        if not kernel32.GetConsoleWindow():
+            kernel32.AllocConsole()
+
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 5)
+            user32.SetForegroundWindow(hwnd)
+
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", buffering=1)
+    except Exception:
+        pass
+
+
+def enable_ansi() -> None:
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def cprint(text: str, color_code: str = "97") -> None:
+    print(f"\033[{color_code}m{text}\033[0m")
+
+
+# ---------------------------------------------------------------------------
+# DOSYA SISTEMI HAZIRLIGI
+# ---------------------------------------------------------------------------
+def ensure_directories() -> None:
+    for directory in (SETQ_ROOT, SYSTEM_DIR, ETE_DIR, WORKSPACE_DIR):
+        os.makedirs(directory, exist_ok=True)
+
+    if not os.path.isfile(CONFIG_PATH):
+        default_config = {
+            "language": "SETQ",
+            "version": SETQ_VERSION,
+            "author": "Seta Studios / scpyedektr",
+            "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "paths": {
+                "root": SETQ_ROOT,
+                "system": SYSTEM_DIR,
+                "ete": ETE_DIR,
+                "workspace": WORKSPACE_DIR,
+                "ete1": os.path.abspath(__file__),
+            },
+            "native_support": True,
+            "encoding": "utf-8",
+        }
+        with open(CONFIG_PATH, "w", encoding="utf-8") as cfg:
+            json.dump(default_config, cfg, indent=4, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# SETQ LEXER
+# ---------------------------------------------------------------------------
+class Token:
+    def __init__(self, token_type: str, value):
+        self.type = token_type
+        self.value = value
+
+    def __repr__(self):
+        return f"Token({self.type}, {self.value!r})"
+
+
+TOKEN_SPEC = [
+    ("COMMENT", r"#.*"),
+    ("NEWLINE", r"\n"),
+    ("SKIP", r"[ \t]+"),
+    ("STRING", r'"(?:\\.|[^"\\])*"'),
+    ("NUMBER", r"\d+(?:\.\d+)?"),
+    ("IDENT", r"[A-Za-z_][A-Za-z0-9_]*"),
+    ("OP", r"==|!=|<=|>=|[+\-*/%<>=!(),{}\[\];:]"),
+]
+TOKEN_REGEX = re.compile(
+    "|".join(f"(?P<{name}>{pattern})" for name, pattern in TOKEN_SPEC)
+)
+
+
+def tokenize(source: str):
+    tokens = []
+    line_num = 1
+    for match in TOKEN_REGEX.finditer(source):
+        kind = match.lastgroup
+        value = match.group()
+
+        if kind == "SKIP":
+            continue
+        elif kind == "COMMENT":
+            continue
+        elif kind == "NEWLINE":
+            tokens.append(Token("NEWLINE", "\n"))
+            line_num += 1
+        elif kind == "NUMBER":
+            if "." in value:
+                tokens.append(Token("NUMBER", float(value)))
+            else:
+                tokens.append(Token("NUMBER", int(value)))
+        elif kind == "STRING":
+            # Tirnaklari kaldir ve kacis karakterlerini coz
+            inner = value[1:-1]
+            inner = inner.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"')
+            tokens.append(Token("STRING", inner))
+        elif kind == "IDENT":
+            if value in ("let", "if", "else", "while", "func", "return", "true", "false"):
+                tokens.append(Token("KEYWORD", value))
+            else:
+                tokens.append(Token("IDENT", value))
+        elif kind == "OP":
+            tokens.append(Token("OP", value))
+
+    tokens.append(Token("EOF", None))
+    return tokens
+
+
+# ---------------------------------------------------------------------------
+# SETQ PARSER & AST
+# ---------------------------------------------------------------------------
+class ASTNode:
+    pass
+
+
+class Program(ASTNode):
+    def __init__(self, statements):
+        self.statements = statements
+
+
+class NumberLiteral(ASTNode):
+    def __init__(self, value):
+        self.value = value
+
+
+class StringLiteral(ASTNode):
+    def __init__(self, value):
+        self.value = value
+
+
+class BoolLiteral(ASTNode):
+    def __init__(self, value):
+        self.value = value
+
+
+class VarAccess(ASTNode):
+    def __init__(self, name):
+        self.name = name
+
+
+class Assign(ASTNode):
+    def __init__(self, name, expr):
+        self.name = name
+        self.expr = expr
+
+
+class LetStatement(ASTNode):
+    def __init__(self, name, expr):
+        self.name = name
+        self.expr = expr
+
+
+class BinaryOp(ASTNode):
+    def __init__(self, op, left, right):
+        self.op = op
+        self.left = left
+        self.right = right
+
+
+class UnaryOp(ASTNode):
+    def __init__(self, op, operand):
+        self.op = op
+        self.operand = operand
+
+
+class IfStatement(ASTNode):
+    def __init__(self, condition, then_block, else_block=None):
+        self.condition = condition
+        self.then_block = then_block
+        self.else_block = else_block
+
+
+class WhileStatement(ASTNode):
+    def __init__(self, condition, body):
+        self.condition = condition
+        self.body = body
+
+
+class FunctionDef(ASTNode):
+    def __init__(self, name, params, body):
+        self.name = name
+        self.params = params
+        self.body = body
+
+
+class FunctionCall(ASTNode):
+    def __init__(self, name, args):
+        self.name = name
+        self.args = args
+
+
+class ReturnStatement(ASTNode):
+    def __init__(self, expr):
+        self.expr = expr
+
+
+class ExprStatement(ASTNode):
+    def __init__(self, expr):
+        self.expr = expr
+
+
+class ReturnSignal(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+class Parser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def current(self):
+        return self.tokens[self.pos]
+
+    def advance(self):
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def expect(self, token_type, value=None):
+        tok = self.current()
+        if tok.type != token_type or (value is not None and tok.value != value):
+            raise SyntaxError(
+                f"Beklenen {token_type} {value!r}, bulunan {tok.type} {tok.value!r}"
+            )
+        return self.advance()
+
+    def skip_newlines(self):
+        while self.current().type == "NEWLINE" or (
+            self.current().type == "OP" and self.current().value == ";"
+        ):
+            self.advance()
+
+    def parse(self):
+        statements = []
+        self.skip_newlines()
+        while self.current().type != "EOF":
+            statements.append(self.statement())
+            self.skip_newlines()
+        return Program(statements)
+
+    def statement(self):
+        self.skip_newlines()
+        tok = self.current()
+
+        if tok.type == "KEYWORD":
+            if tok.value == "let":
+                return self.parse_let()
+            if tok.value == "if":
+                return self.parse_if()
+            if tok.value == "while":
+                return self.parse_while()
+            if tok.value == "func":
+                return self.parse_func()
+            if tok.value == "return":
+                self.advance()
+                expr = self.expression()
+                self.consume_line_end()
+                return ReturnStatement(expr)
+
+        if tok.type == "IDENT" and self.tokens[self.pos + 1].type == "OP" and self.tokens[self.pos + 1].value == "=":
+            name = self.advance().value
+            self.advance()  # '='
+            expr = self.expression()
+            self.consume_line_end()
+            return Assign(name, expr)
+
+        expr = self.expression()
+        self.consume_line_end()
+        return ExprStatement(expr)
+
+    def consume_line_end(self):
+        tok = self.current()
+        if tok.type == "NEWLINE":
+            self.advance()
+        elif tok.type == "OP" and tok.value == ";":
+            self.advance()
+        elif tok.type != "EOF" and not (tok.type == "OP" and tok.value == "}"):
+            raise SyntaxError(f"Satir sonu bekleniyordu, bulunan: {tok.value!r}")
+
+    def parse_block(self):
+        self.skip_newlines()
+        self.expect("OP", "{")
+        self.skip_newlines()
+        statements = []
+        while not (self.current().type == "OP" and self.current().value == "}"):
+            if self.current().type == "EOF":
+                raise SyntaxError("Kapanmamis '{' blogu")
+            statements.append(self.statement())
+            self.skip_newlines()
+        self.expect("OP", "}")
+        return Program(statements)
+
+    def parse_let(self):
+        self.expect("KEYWORD", "let")
+        name = self.expect("IDENT").value
+        self.expect("OP", "=")
+        expr = self.expression()
+        self.consume_line_end()
+        return LetStatement(name, expr)
+
+    def parse_if(self):
+        self.expect("KEYWORD", "if")
+        condition = self.expression()
+        then_block = self.parse_block()
+        else_block = None
+        self.skip_newlines()
+        if self.current().type == "KEYWORD" and self.current().value == "else":
+            self.advance()
+            else_block = self.parse_block()
+        return IfStatement(condition, then_block, else_block)
+
+    def parse_while(self):
+        self.expect("KEYWORD", "while")
+        condition = self.expression()
+        body = self.parse_block()
+        return WhileStatement(condition, body)
+
+    def parse_func(self):
+        self.expect("KEYWORD", "func")
+        name = self.expect("IDENT").value
+        self.expect("OP", "(")
+        params = []
+        if not (self.current().type == "OP" and self.current().value == ")"):
+            while True:
+                params.append(self.expect("IDENT").value)
+                if self.current().type == "OP" and self.current().value == ",":
+                    self.advance()
+                else:
+                    break
+        self.expect("OP", ")")
+        body = self.parse_block()
+        return FunctionDef(name, params, body)
+
+    # Ifade ayristirma (precedence)
+    def expression(self):
+        return self.comparison()
+
+    def comparison(self):
+        left = self.addition()
+        while self.current().type == "OP" and self.current().value in ("==", "!=", "<", ">", "<=", ">="):
+            op = self.advance().value
+            right = self.addition()
+            left = BinaryOp(op, left, right)
+        return left
+
+    def addition(self):
+        left = self.multiplication()
+        while self.current().type == "OP" and self.current().value in ("+", "-"):
+            op = self.advance().value
+            right = self.multiplication()
+            left = BinaryOp(op, left, right)
+        return left
+
+    def multiplication(self):
+        left = self.unary()
+        while self.current().type == "OP" and self.current().value in ("*", "/", "%"):
+            op = self.advance().value
+            right = self.unary()
+            left = BinaryOp(op, left, right)
+        return left
+
+    def unary(self):
+        if self.current().type == "OP" and self.current().value in ("-", "!"):
+            op = self.advance().value
+            return UnaryOp(op, self.unary())
+        return self.primary()
+
+    def primary(self):
+        tok = self.current()
+
+        if tok.type == "NUMBER":
+            self.advance()
+            return NumberLiteral(tok.value)
+
+        if tok.type == "STRING":
+            self.advance()
+            return StringLiteral(tok.value)
+
+        if tok.type == "KEYWORD" and tok.value in ("true", "false"):
+            self.advance()
+            return BoolLiteral(tok.value == "true")
+
+        if tok.type == "IDENT":
+            name = self.advance().value
+            if self.current().type == "OP" and self.current().value == "(":
+                self.advance()
+                args = []
+                if not (self.current().type == "OP" and self.current().value == ")"):
+                    while True:
+                        args.append(self.expression())
+                        if self.current().type == "OP" and self.current().value == ",":
+                            self.advance()
+                        else:
+                            break
+                self.expect("OP", ")")
+                return FunctionCall(name, args)
+            return VarAccess(name)
+
+        if tok.type == "OP" and tok.value == "(":
+            self.advance()
+            expr = self.expression()
+            self.expect("OP", ")")
+            return expr
+
+        raise SyntaxError(f"Beklenmeyen token: {tok.type} {tok.value!r}")
+
+
+# ---------------------------------------------------------------------------
+# SETQ EVALUATOR
+# ---------------------------------------------------------------------------
+class Environment:
+    def __init__(self, parent=None):
+        self.variables = {}
+        self.parent = parent
+
+    def define(self, name, value):
+        self.variables[name] = value
+
+    def get(self, name):
+        if name in self.variables:
+            return self.variables[name]
+        if self.parent is not None:
+            return self.parent.get(name)
+        raise NameError(f"Tanimsiz degisken: {name}")
+
+    def set(self, name, value):
+        if name in self.variables:
+            self.variables[name] = value
+            return
+        if self.parent is not None:
+            self.parent.set(name, value)
+            return
+        self.variables[name] = value
+
+
+class SetqFunction:
+    def __init__(self, name, params, body, closure_env):
+        self.name = name
+        self.params = params
+        self.body = body
+        self.closure_env = closure_env
+
+    def __repr__(self):
+        return f"<SETQ Function {self.name}>"
+
+
+class Evaluator:
+    def __init__(self):
+        self.global_env = Environment()
+        self.register_builtins()
+
+    def register_builtins(self):
+        def builtin_print(*args):
+            text = " ".join(str(a) for a in args)
+            print(text)
+            return None
+
+        def builtin_len(value):
+            return len(value)
+
+        def builtin_range(*args):
+            return list(range(*[int(a) for a in args]))
+
+        def builtin_str(value):
+            return str(value)
+
+        def builtin_int(value):
+            return int(value)
+
+        def builtin_float(value):
+            return float(value)
+
+        def builtin_type(value):
+            return type(value).__name__
+
+        def builtin_abs(value):
+            return abs(value)
+
+        def builtin_sqrt(value):
+            return math.sqrt(value)
+
+        def builtin_input(prompt=""):
+            try:
+                return input(str(prompt))
+            except EOFError:
+                return ""
+
+        def builtin_load_dll(path, func_name, arg_types=None, restype=ctypes.c_int):
+            """
+            Native DLL cagirma ornegi:
+            load_dll("C:\\Windows\\System32\\user32.dll", "MessageBoxW", ...)
+            """
+            if arg_types is None:
+                arg_types = []
+            dll = ctypes.CDLL(path)
+            fn = getattr(dll, func_name)
+            fn.argtypes = arg_types
+            fn.restype = restype
+
+            def wrapper(*call_args):
+                return fn(*call_args)
+
+            return wrapper
+
+        def builtin_sleep(seconds):
+            time.sleep(float(seconds))
+            return None
+
+        def builtin_write_file(path, content):
+            with open(str(path), "w", encoding="utf-8") as f:
+                f.write(str(content))
+            return True
+
+        def builtin_read_file(path):
+            with open(str(path), "r", encoding="utf-8") as f:
+                return f.read()
+
+        self.global_env.define("print", builtin_print)
+        self.global_env.define("len", builtin_len)
+        self.global_env.define("range", builtin_range)
+        self.global_env.define("str", builtin_str)
+        self.global_env.define("int", builtin_int)
+        self.global_env.define("float", builtin_float)
+        self.global_env.define("type", builtin_type)
+        self.global_env.define("abs", builtin_abs)
+        self.global_env.define("sqrt", builtin_sqrt)
+        self.global_env.define("input", builtin_input)
+        self.global_env.define("load_dll", builtin_load_dll)
+        self.global_env.define("sleep", builtin_sleep)
+        self.global_env.define("write_file", builtin_write_file)
+        self.global_env.define("read_file", builtin_read_file)
+
+    def eval_program(self, program: Program, env=None):
+        if env is None:
+            env = self.global_env
+        last_result = None
+        for stmt in program.statements:
+            last_result = self.eval_statement(stmt, env)
+        return last_result
+
+    def eval_statement(self, node: ASTNode, env: Environment):
+        if isinstance(node, LetStatement):
+            value = self.eval_expr(node.expr, env)
+            env.define(node.name, value)
+            return value
+
+        if isinstance(node, Assign):
+            value = self.eval_expr(node.expr, env)
+            env.set(node.name, value)
+            return value
+
+        if isinstance(node, ExprStatement):
+            return self.eval_expr(node.expr, env)
+
+        if isinstance(node, IfStatement):
+            condition = self.eval_expr(node.condition, env)
+            if condition:
+                return self.eval_program(node.then_block, Environment(env))
+            elif node.else_block is not None:
+                return self.eval_program(node.else_block, Environment(env))
+            return None
+
+        if isinstance(node, WhileStatement):
+            count = 0
+            while self.eval_expr(node.condition, env):
+                self.eval_program(node.body, Environment(env))
+                count += 1
+                if count > 100000:
+                    raise RuntimeError("Sonsuz dongu korumasi devreye girdi")
+            return None
+
+        if isinstance(node, FunctionDef):
+            func = SetqFunction(node.name, node.params, node.body, env)
+            env.define(node.name, func)
+            return func
+
+        if isinstance(node, ReturnStatement):
+            value = self.eval_expr(node.expr, env)
+            raise ReturnSignal(value)
+
+        raise RuntimeError(f"Bilinmeyen ifade dugumu: {node}")
+
+    def eval_expr(self, node: ASTNode, env: Environment):
+        if isinstance(node, NumberLiteral):
+            return node.value
+
+        if isinstance(node, StringLiteral):
+            return node.value
+
+        if isinstance(node, BoolLiteral):
+            return node.value
+
+        if isinstance(node, VarAccess):
+            return env.get(node.name)
+
+        if isinstance(node, UnaryOp):
+            val = self.eval_expr(node.operand, env)
+            if node.op == "-":
+                return -val
+            if node.op == "!":
+                return not val
+            raise RuntimeError(f"Bilinmeyen tekli operator: {node.op}")
+
+        if isinstance(node, BinaryOp):
+            left = self.eval_expr(node.left, env)
+            right = self.eval_expr(node.right, env)
+
+            if node.op == "+":
+                return left + right
+            if node.op == "-":
+                return left - right
+            if node.op == "*":
+                return left * right
+            if node.op == "/":
+                if right == 0:
+                    raise ZeroDivisionError("Sifira bolme hatasi")
+                return left / right
+            if node.op == "%":
+                return left % right
+            if node.op == "==":
+                return left == right
+            if node.op == "!=":
+                return left != right
+            if node.op == "<":
+                return left < right
+            if node.op == ">":
+                return left > right
+            if node.op == "<=":
+                return left <= right
+            if node.op == ">=":
+                return left >= right
+            raise RuntimeError(f"Bilinmeyen operator: {node.op}")
+
+        if isinstance(node, FunctionCall):
+            func = env.get(node.name)
+            args = [self.eval_expr(arg, env) for arg in node.args]
+
+            if isinstance(func, SetqFunction):
+                call_env = Environment(func.closure_env)
+                for param_name, arg_value in zip(func.params, args):
+                    call_env.define(param_name, arg_value)
+                try:
+                    return self.eval_program(func.body, call_env)
+                except ReturnSignal as sig:
+                    return sig.value
+
+            if callable(func):
+                return func(*args)
+
+            raise RuntimeError(f"{node.name} cagrilabilir bir nesne degil")
+
+        raise RuntimeError(f"Bilinmeyen ifade dugumu: {node}")
+
+
+# ---------------------------------------------------------------------------
+# DEMO .SETQ PROGRAMI
+# ---------------------------------------------------------------------------
+DEMO_SETQ_CODE = r'''
+# SETQ Ornek Programi
+print "=== SETQ Demo Programi Basladi ==="
+
+let sayi1 = 12
+let sayi2 = 30
+let toplam = sayi1 + sayi2
+print "Toplam:"
+print toplam
+
+func faktoriyel(n) {
+    let sonuc = 1
+    let i = 1
+    while i <= n {
+        sonuc = sonuc * i
+        i = i + 1
+    }
+    return sonuc
+}
+
+let f5 = faktoriyel(5)
+print "5! ="
+print f5
+
+func merhaba(isim) {
+    print "Merhaba SETQ kullanicisi:"
+    print isim
+    return isim
+}
+
+merhaba("Seta Studios")
+
+if toplam > 40 {
+    print "Toplam 40'tan buyuk."
+} else {
+    print "Toplam 40 veya daha kucuk."
+}
+
+print "=== SETQ Demo Programi Bitti ==="
+'''
+
+
+# ---------------------------------------------------------------------------
+# NATIVE / RAPOR / ETKILESIMLI MOD
+# ---------------------------------------------------------------------------
+def create_demo_files() -> None:
+    with open(DEMO_SETQ_PATH, "w", encoding="utf-8") as demo_file:
+        demo_file.write(DEMO_SETQ_CODE.strip() + "\n")
+
+
+def run_source(source: str, evaluator: Evaluator):
+    tokens = tokenize(source)
+    parser = Parser(tokens)
+    ast = parser.parse()
+    return evaluator.eval_program(ast)
+
+
+def native_ctypes_check() -> str:
+    """Windows uzerinde ctypes ile sistem DLL erisimini test eder."""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        tick_count = kernel32.GetTickCount()
+        return f"OK - kernel32.dll erisimi basarili (GetTickCount={tick_count})"
+    except Exception as exc:
+        return f"UYARI - native test yapilamadi: {exc}"
+
+
+def write_report(report_lines) -> None:
+    with open(REPORT_PATH, "w", encoding="utf-8") as rep:
+        rep.write("\n".join(report_lines) + "\n")
+
+
+def interactive_repl(evaluator: Evaluator) -> None:
+    cprint("\n--- SETQ Interactive Console ---", "96")
+    cprint("Komutlar: :quit / :exit cikis, :demo demo .setq calistir, :file <yol> dosya calistir", "93")
+    cprint("Ornek SETQ satiri: let x = 5 + 3", "90")
+
+    while True:
+        try:
+            line = input("\033[92msetq>\033[0m ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
+        if not line:
+            continue
+
+        if line.lower() in (":quit", ":exit", "exit", "quit"):
+            break
+
+        if line.lower() == ":demo":
+            try:
+                run_source(DEMO_SETQ_CODE, evaluator)
+            except Exception as exc:
+                cprint(f"Hata: {exc}", "91")
+            continue
+
+        if line.lower().startswith(":file "):
+            file_path = line[6:].strip().strip('"')
+            try:
+                with open(file_path, "r", encoding="utf-8") as fh:
+                    run_source(fh.read(), evaluator)
+            except Exception as exc:
+                cprint(f"Dosya calistirma hatasi: {exc}", "91")
+            continue
+
+        try:
+            result = run_source(line, evaluator)
+            if result is not None:
+                cprint(f"=> {result}", "92")
+        except Exception as exc:
+            cprint(f"Hata: {type(exc).__name__}: {exc}", "91")
+
+
+# ---------------------------------------------------------------------------
+# ANA GIRIS
+# ---------------------------------------------------------------------------
+def main() -> None:
+    ensure_console()
+    enable_ansi()
+
+    try:
+        os.system("title SETQ Runtime - ete1.pyw")
+        os.system("cls")
+    except Exception:
+        pass
+
+    ensure_directories()
+    create_demo_files()
+
+    report = []
+    report.append("============================================================")
+    report.append(f"{SETQ_NAME} v{SETQ_VERSION}")
+    report.append("============================================================")
+    report.append(f"Tarih       : {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    report.append(f"Python      : {sys.version.split()[0]}")
+    report.append(f"Platform    : {platform.platform()}")
+    report.append(f"Calisan Dosya: {os.path.abspath(__file__)}")
+    report.append(f"Workspace   : {WORKSPACE_DIR}")
+    report.append(f"Demo .setq  : {DEMO_SETQ_PATH}")
+    report.append(f"Native Test : {native_ctypes_check()}")
+    report.append("============================================================")
+
+    for line in report:
+        cprint(line, "96")
+
+    evaluator = Evaluator()
+
+    cprint("\n[1/2] demo.setq dosyasi calistiriliyor...", "93")
+    try:
+        run_source(DEMO_SETQ_CODE, evaluator)
+        report.append("Demo calistirma: BASARILI")
+    except Exception as exc:
+        cprint(f"Demo hatasi: {exc}", "91")
+        report.append(f"Demo calistirma: HATA - {exc}")
+
+    write_report(report)
+    cprint(f"\nRapor kaydedildi: {REPORT_PATH}", "92")
+
+    # Etkilesimli konsolu baslat
+    interactive_repl(evaluator)
+
+    cprint("\nSETQ Runtime kapatiliyor. Iyi calismalar!", "92")
+
+
+if __name__ == "__main__":
+    main()
