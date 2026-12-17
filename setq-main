@@ -1,19 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-SETQ Main Installer (CMD Console)
-Dosya Adi (GitHub): setq-main
-PC Uzerindeki Calisan Adi: C:\setq\content.pyw
+SETQ Main Installer v2 (CMD Console)
+GitHub: setq-main  →  PC'de: C:\setq\content.pyw
 
-Gorevi:
-1. CMD konsol penceresi acar.
-2. Ingilizce olarak "Do you want to install this language?" diye sorar.
-3. N / n basilirsa C:\setq dahil her seyi siler ve CMD kapanir.
-4. Y / y basilirsa:
-   - Renk degistiren, yuz ifadesi olan ve "-" isaretleriyle artan
-     bir ilerleme cubugu gosterir.
-   - C:\setq\system\ete klasorunu olusturur.
-   - GitHub'daki setq1 dosyasini indirir.
-   - C:\setq\system\ete\ete1.pyw dosyasina yazar ve calistirir.
+Yenilikler:
+- Y/N sorusu (Ingilizce)
+- Renkli, yuzlu, '-' ile artan ilerleme cubugu
+- C:\setq\system\ete\ete1.pyw olusturma + setq1 indirme
+- .setq dosya iliskilendirme (HKCU — admin gerekmez)
+- SETQ Shell (.cmd) olusturma + PATH'e ekleme
+- Kurulum sonrasi shell'i otomatik acma
 """
 
 import ctypes
@@ -25,40 +21,27 @@ import urllib.request
 import subprocess
 import msvcrt
 
-# ---------------------------------------------------------------------------
-# YAPILANDIRMA
-# ---------------------------------------------------------------------------
 SETQ1_URL = "https://raw.githubusercontent.com/scpyedektr/setq-seta-studios/refs/heads/main/setq1"
 SETQ_ROOT = r"C:\setq"
+SYSTEM_DIR = r"C:\setq\system"
 ETE_DIR = r"C:\setq\system\ete"
 ETE1_PYW = os.path.join(ETE_DIR, "ete1.pyw")
+SHELL_CMD = os.path.join(SETQ_ROOT, "setq.cmd")
+SHELL_PYW = os.path.join(SETQ_ROOT, "setq-shell.pyw")
 
-# ---------------------------------------------------------------------------
-# KONSOL VE ANSI RENK HAZIRLIGI
-# ---------------------------------------------------------------------------
+
 def ensure_console_window() -> None:
-    """
-    Dosya pythonw.exe / .pyw ile calistirilmissa bile yeni bir CMD penceresi acar
-    ve stdout/stderr akislarini bu pencereye baglar.
-    """
     if os.name != "nt":
         return
-
     try:
-        kernel32 = ctypes.windll.kernel32
-        user32 = ctypes.windll.user32
-
-        hwnd = kernel32.GetConsoleWindow()
-        if not hwnd:
-            kernel32.AllocConsole()
-
-        # Yeni konsol penceresini one getir
-        new_hwnd = kernel32.GetConsoleWindow()
-        if new_hwnd:
-            user32.ShowWindow(new_hwnd, 5)  # SW_SHOW
-            user32.SetForegroundWindow(new_hwnd)
-
-        # Standart akislari konsola yonlendir
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        if not k32.GetConsoleWindow():
+            k32.AllocConsole()
+        hwnd = k32.GetConsoleWindow()
+        if hwnd:
+            u32.ShowWindow(hwnd, 5)
+            u32.SetForegroundWindow(hwnd)
         sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
         sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
         sys.stdin = open("CONIN$", "r", encoding="utf-8", buffering=1)
@@ -67,22 +50,20 @@ def ensure_console_window() -> None:
 
 
 def enable_windows_ansi() -> None:
-    """Windows 10/11 CMD uzerinde ANSI renk kodlarini etkinlestirir."""
     if os.name != "nt":
         return
     try:
-        kernel32 = ctypes.windll.kernel32
-        stdout_handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-        mode = ctypes.c_uint32()
-        if kernel32.GetConsoleMode(stdout_handle, ctypes.byref(mode)):
-            # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-            kernel32.SetConsoleMode(stdout_handle, mode.value | 0x0004)
+        k32 = ctypes.windll.kernel32
+        h = k32.GetStdHandle(-11)
+        m = ctypes.c_uint32()
+        if k32.GetConsoleMode(h, ctypes.byref(m)):
+            k32.SetConsoleMode(h, m.value | 0x0004)
     except Exception:
         pass
 
 
-def color(text: str, ansi_code: str) -> str:
-    return f"\033[{ansi_code}m{text}\033[0m"
+def color(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m"
 
 
 def hide_cursor() -> None:
@@ -93,70 +74,49 @@ def show_cursor() -> None:
     print("\033[?25h", end="", flush=True)
 
 
-# ---------------------------------------------------------------------------
-# SILME ISLEMI (N SECILDIGINDE)
-# ---------------------------------------------------------------------------
 def delete_everything_and_exit() -> None:
-    """
-    N secildiginde C:\setq altindaki her seyi siler.
-    Calisan content.pyw dosyasi kilitli kalabilecegi icin once Python ile
-    silmeyi dener, ardindan gecikmeli CMD temizligi baslatir.
-    """
     print()
     print(color("Cancelling installation and removing C:\\setq ...", "91"))
     time.sleep(0.5)
 
-    # 1. Python seviyesinde temizleme denemesi
+    # Registry temizligi (HKCU)
     try:
-        if os.path.isdir(SETQ_ROOT):
-            # Calisan dosya haricindekileri sil
-            for root_dir, dirs, files in os.walk(SETQ_ROOT, topdown=False):
-                for file_name in files:
-                    file_path = os.path.join(root_dir, file_name)
-                    try:
-                        os.chmod(file_path, 0o777)
-                        os.remove(file_path)
-                    except Exception:
-                        pass
-                for dir_name in dirs:
-                    dir_path = os.path.join(root_dir, dir_name)
-                    try:
-                        os.rmdir(dir_path)
-                    except Exception:
-                        pass
+        import winreg
+        for key_path in (
+            r"Software\Classes\.setq",
+            r"Software\Classes\setqfile",
+        ):
             try:
-                os.rmdir(SETQ_ROOT)
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path)
             except Exception:
                 pass
     except Exception:
         pass
 
-    # 2. Eger content.pyw hala acik ise arka planda 1 saniye sonra zorla sil
+    # Dosyalari sil
     try:
-        cleanup_cmd = (
-            f'cmd /c timeout /t 1 /nobreak >nul & '
-            f'rmdir /s /q "{SETQ_ROOT}" >nul 2>&1'
-        )
-        subprocess.Popen(
-            cleanup_cmd,
-            shell=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        if os.path.isdir(SETQ_ROOT):
+            shutil.rmtree(SETQ_ROOT, ignore_errors=True)
     except Exception:
         pass
 
-    print(color("All SETQ files have been removed. Closing CMD...", "91"))
-    time.sleep(1.0)
+    # Eger content.pyw hala acik ise 1 sn sonra zorla sil
+    try:
+        cleanup = f'cmd /c timeout /t 1 /nobreak >nul & rmdir /s /q "{SETQ_ROOT}" >nul 2>&1'
+        subprocess.Popen(cleanup, shell=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+
+    print(color("Everything removed. Closing CMD...", "91"))
+    time.sleep(1)
     sys.exit(0)
 
 
-# ---------------------------------------------------------------------------
-# SORU EKRANI: Y / N
-# ---------------------------------------------------------------------------
 def ask_install_question() -> None:
     print()
     print(color("============================================================", "96"))
-    print(color("                    SETQ LANGUAGE SETUP                     ", "96"))
+    print(color("                SETQ LANGUAGE SETUP  (v2)                   ", "96"))
     print(color("============================================================", "96"))
     print()
     print(color("Do you want to install this language? (Y/N)", "93"))
@@ -168,183 +128,877 @@ def ask_install_question() -> None:
             key = msvcrt.getch()
         except Exception:
             raw = input("Choice (Y/N): ").strip().upper()
-            key = raw[:1].encode("utf-8", errors="ignore") if raw else b""
-
+            key = raw[:1].encode() if raw else b""
         if not key:
             continue
-
-        # Yon tuslari / ozel tuslar iki bayt gelir (0 veya 224 ile baslar)
         if key in (b"\x00", b"\xe0"):
             try:
                 msvcrt.getch()
             except Exception:
                 pass
             continue
-
-        char = key.decode("utf-8", errors="ignore").upper()
-        if char == "Y":
+        ch = key.decode("utf-8", "ignore").upper()
+        if ch == "Y":
             print(color("Y selected. Starting installation...", "92"))
             return
-        elif char == "N":
+        if ch == "N":
             print(color("N selected.", "91"))
             delete_everything_and_exit()
 
 
-# ---------------------------------------------------------------------------
-# ILERLEME CUBUGU
-# ---------------------------------------------------------------------------
 def draw_progress_screen(percent: int, step_index: int, total_steps: int) -> None:
-    """
-    Istenen gorunum:
-      - Ustte yuz ifadesi ve yuzde
-      - Altta '-' karakterleriyle artan cubuk
-      - Renkler kirmizi -> sari -> cyan -> yesil olarak degisir
-    """
-    filled_count = step_index
-    empty_count = max(0, total_steps - step_index)
-    bar_text = "-" * filled_count + " " * empty_count
+    filled = step_index
+    empty = max(0, total_steps - step_index)
+    bar_text = "-" * filled + " " * empty
 
-    # Renk gecisleri
     if percent <= 30:
-        ansi = "91"      # kirmizi
+        ansi = "91"
     elif percent <= 60:
-        ansi = "93"      # sari
+        ansi = "93"
     elif percent <= 85:
-        ansi = "96"      # cyan
+        ansi = "96"
     else:
-        ansi = "92"      # yesil
+        ansi = "92"
 
-    # Yuz ifadeleri
-    faces = {
-        0: "(^_^)",
-        1: "(^_^)",
-        2: "(^_^)",
-        3: "(-_-)",
-        4: "(-_-)",
-        5: "(o_o)",
-        6: "(o_o)",
-        7: "(^_~)",
-        8: "(^_~)",
-        9: "(^o^)",
-        10: "(^o^)",
-    }
+    faces = {0: "(^_^)", 1: "(^_^)", 2: "(^_^)", 3: "(-_-)", 4: "(-_-)",
+             5: "(o_o)", 6: "(o_o)", 7: "(^_~)", 8: "(^_~)", 9: "(^o^)", 10: "(^o^)"}
     face = faces.get(step_index, "(^o^)")
 
-    # Iki satirlik dinamik blok:
-    # Satir 1: (^_^)   %10
-    # Satir 2: --         [----      ]
     line1 = f"  {color(face, ansi)}   {color('%' + str(percent), ansi + ';1')}"
     line2 = f"  {color(bar_text, ansi)}"
 
-    # Onceki iki satiri temizleyip yeniden yaz
     if step_index == 0:
         print()
         print()
         print(line1)
         print(line2, end="", flush=True)
     else:
-        print("\033[2A", end="")  # 2 satir yukari cik
+        print("\033[2A", end="")
         print("\r" + " " * 70 + "\r", end="")
         print(line1)
         print("\r" + " " * 70 + "\r", end="")
         print(line2, end="", flush=True)
 
 
-# ---------------------------------------------------------------------------
-# SETQ1 INDIRME VE ETE1.PYW OLUSTURMA
-# ---------------------------------------------------------------------------
 def fetch_setq1_code() -> str:
-    """
-    GitHub'daki setq1 dosyasini indirir.
-    Bos veya hataliysa yedek calisan bir SETQ baslangic kodu dondurur.
-    """
     try:
-        request = urllib.request.Request(
+        req = urllib.request.Request(
             SETQ1_URL,
-            headers={
-                "User-Agent": "SETQ-Core/1.0",
-                "Cache-Control": "no-cache",
-            },
+            headers={"User-Agent": "SETQ-Core/2.0", "Cache-Control": "no-cache"},
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
-            raw = response.read().decode("utf-8", errors="replace").strip()
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", "replace").strip()
             if raw:
                 return raw
     except Exception:
         pass
+    return (
+        "print('SETQ System loaded (fallback)')\n"
+        "print('ete1.pyw running')\n"
+        "print('Hello from SETQ!')\n"
+    )
 
-    # Yedek kod (setq1 indirilemezse calisacak tam SETQ cekirdegi)
-    fallback = '''# -*- coding: utf-8 -*-
+
+def register_setq_file_association() -> None:
+    """
+    .setq -> ete1.pyw iliskilendirmesi (HKCU, admin gerekmez).
+    """
+    try:
+        import winreg
+
+        python_exe = sys.executable
+        if python_exe.lower().endswith("pythonw.exe"):
+            pythonw = python_exe
+        else:
+            cand = os.path.join(os.path.dirname(python_exe), "pythonw.exe")
+            pythonw = cand if os.path.isfile(cand) else python_exe
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.setq") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "setqfile")
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\setqfile") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "SETQ Script File")
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              r"Software\Classes\setqfile\DefaultIcon") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f"{pythonw},0")
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              r"Software\Classes\setqfile\shell\open\command") as k:
+            winreg.SetValueEx(
+                k, "", 0, winreg.REG_SZ,
+                f'"{pythonw}" "{ETE1_PYW}" "%1"'
+            )
+
+        # .setq uzantisi degisti bildirimi (Explorer'a)
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
+    except Exception as exc:
+        print(color(f"Registry uyarisi: {exc}", "93"))
+
+
+def create_setq_shell_launcher() -> None:
+    """
+    SETQ Shell baslatici (.cmd) olusturur ve PATH'e ekler.
+    setq.cmd  ->  pythonw setq-shell.pyw %*  (konsol icinde)
+    """
+    shell_code = r'''# -*- coding: utf-8 -*-
+"""
+SETQ Shell — SETQ'a ozel CMD
+"""
 import os
 import sys
 import time
+import json
+import shlex
+import subprocess
+import ctypes
 
-print("SETQ System loaded (fallback mode)")
-print("Path:", os.path.abspath(__file__))
-print("Time:", time.strftime("%Y-%m-%d %H:%M:%S"))
+if os.name == "nt":
+    try:
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        if not k32.GetConsoleWindow():
+            k32.AllocConsole()
+        hwnd = k32.GetConsoleWindow()
+        if hwnd:
+            u32.ShowWindow(hwnd, 5)
+            u32.SetForegroundWindow(hwnd)
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", buffering=1)
+    except Exception:
+        pass
+
+    try:
+        h = ctypes.windll.kernel32.GetStdHandle(-11)
+        m = ctypes.c_uint32()
+        if ctypes.windll.kernel32.GetConsoleMode(h, ctypes.byref(m)):
+            ctypes.windll.kernel32.SetConsoleMode(h, m.value | 0x0004)
+    except Exception:
+        pass
+
+SETQ_ROOT = r"C:\setq"
+ETE1 = r"C:\setq\system\ete\ete1.pyw"
+HISTORY_FILE = r"C:\setq\system\shell_history.txt"
+ALIAS_FILE = r"C:\setq\system\aliases.json"
+
+C_RESET = "\033[0m"
+C_BOLD = "\033[1m"
+C_CYAN = "\033[96m"
+C_GREEN = "\033[92m"
+C_YELLOW = "\033[93m"
+C_RED = "\033[91m"
+C_GRAY = "\033[90m"
+C_MAGENTA = "\033[95m"
+
+
+def cprint(text, code=C_CYAN):
+    print(f"{code}{text}{C_RESET}")
+
+
+def load_aliases():
+    try:
+        with open(ALIAS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_aliases(aliases):
+    try:
+        os.makedirs(os.path.dirname(ALIAS_FILE), exist_ok=True)
+        with open(ALIAS_FILE, "w", encoding="utf-8") as f:
+            json.dump(aliases, f, indent=2)
+    except Exception:
+        pass
+
+
+def append_history(line):
+    try:
+        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+        with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n")
+    except Exception:
+        pass
+
+
+def banner():
+    print()
+    cprint("  ███████╗███████╗████████╗ ██████╗ ", C_CYAN)
+    cprint("  ██╔════╝██╔════╝╚══██╔══╝██╔═══██╗", C_CYAN)
+    cprint("  ███████╗█████╗     ██║   ██║   ██║", C_CYAN)
+    cprint("  ╚════██║██╔══╝     ██║   ██║▄▄ ██║", C_CYAN)
+    cprint("  ███████║███████╗   ██║   ╚██████╔╝", C_CYAN)
+    cprint("  ╚══════╝╚══════╝   ╚═╝    ╚═══╝  ", C_CYAN)
+    cprint("  SETQ Shell  v0.2  —  Seta Studios", C_GRAY)
+    cprint("  ':help' ile komutlari gorebilirsin.", C_GRAY)
+    print()
+
+
+def cmd_open(args):
+    """
+    Kullanim:
+      :setq open <dosya.setq>
+      :setq open <ete1.pyw> :index <kelime>
+      :setq open <ete1.pyw> :index <kelime> :arg <deger>
+    """
+    if not args:
+        cprint("Kullanim: :setq open <dosya> [:index <kelime>]", C_YELLOW)
+        return
+
+    target = args[0]
+    rest = args[1:]
+
+    # Eger hedef ete1.pyw ise ve :index verilmisse, SETQ Shell dogrudan
+    # ete1.pyw icindeki index'i tetikler.
+    if os.path.basename(target).lower() == "ete1.pyw":
+        if ":index" in rest:
+            idx = rest.index(":index")
+            if idx + 1 < len(rest):
+                word = rest[idx + 1]
+                # ete1.pyw'yi index argumaniyla cagir
+                runner = sys.executable
+                if runner.lower().endswith("pythonw.exe"):
+                    cand = os.path.join(os.path.dirname(runner), "python.exe")
+                    if os.path.isfile(cand):
+                        runner = cand
+                subprocess.Popen([runner, ETE1, "--index", word])
+                cprint(f"SETQ index tetiklendi: {word}", C_GREEN)
+                return
+
+        # Sade ac
+        runner = sys.executable
+        if runner.lower().endswith("pythonw.exe"):
+            cand = os.path.join(os.path.dirname(runner), "python.exe")
+            if os.path.isfile(cand):
+                runner = cand
+        subprocess.Popen([runner, target])
+        cprint(f"Acilan: {target}", C_GREEN)
+        return
+
+    # Normal dosya ise varsayilan programla ac
+    try:
+        os.startfile(target)
+        cprint(f"Acilan: {target}", C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_run(args):
+    """
+    Bir .setq dosyasini dogrudan calistir.
+    """
+    if not args:
+        cprint("Kullanim: :run <dosya.setq>", C_YELLOW)
+        return
+    target = args[0]
+    if not os.path.isfile(target):
+        cprint(f"Dosya bulunamadi: {target}", C_RED)
+        return
+    runner = sys.executable
+    if runner.lower().endswith("pythonw.exe"):
+        cand = os.path.join(os.path.dirname(runner), "python.exe")
+        if os.path.isfile(cand):
+            runner = cand
+    subprocess.Popen([runner, ETE1, target])
+    cprint(f"Calistiriliyor: {target}", C_GREEN)
+
+
+def cmd_cd(args):
+    if not args:
+        print(os.getcwd())
+        return
+    try:
+        os.chdir(args[0])
+        cprint(f"Klasor degisti: {os.getcwd()}", C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_ls(args):
+    target = args[0] if args else "."
+    try:
+        for name in sorted(os.listdir(target)):
+            full = os.path.join(target, name)
+            kind = "/" if os.path.isdir(full) else ""
+            cprint(f"  {name}{kind}", C_CYAN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_cat(args):
+    if not args:
+        cprint("Kullanim: :cat <dosya>", C_YELLOW)
+        return
+    try:
+        with open(args[0], "r", encoding="utf-8") as f:
+            print(f.read())
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_echo(args):
+    print(" ".join(args))
+
+
+def cmd_clear(args):
+    os.system("cls" if os.name == "nt" else "clear")
+
+
+def cmd_help(args):
+    rows = [
+        (":help", "Bu yardim ekranini gosterir"),
+        (":setq open <dosya>", "SETQ dosyasi veya ete1.pyw acar"),
+        (":setq open ete1.pyw :index <kelime>", "Index tetikler"),
+        (":run <dosya.setq>", "SETQ dosyasini calistirir"),
+        (":cd <yol>", "Klasor degistirir"),
+        (":ls [yol]", "Klasor icerigini listeler"),
+        (":cat <dosya>", "Dosya icerigini yazar"),
+        (":echo <metin>", "Ekrana metin yazar"),
+        (":clear", "Ekrani temizler"),
+        (":time", "Saati yazar"),
+        (":date", "Tarihi yazar"),
+        (":calc <ifade>", "Matematik hesaplar (ornek: 2+2*3)"),
+        (":sys", "Sistem bilgilerini gosterir"),
+        (":whoami", "Aktif kullanici"),
+        (":version", "SETQ surumu"),
+        (":tree", "C:\\setq agacini gosterir"),
+        (":env <ad>", "Ortam degiskeni okur"),
+        (":alias <ad> <komut...>", "Alias olusturur"),
+        (":aliases", "Tum aliaslari listeler"),
+        (":unalias <ad>", "Alias siler"),
+        (":history", "Komut gecmisini gosterir"),
+        (":clear-history", "Gecmisi temizler"),
+        (":theme dark|light", "Tema degistirir"),
+        (":status", "SETQ durumunu gosterir"),
+        (":doctor", "Sistem saglik kontrolu"),
+        (":title <metin>", "CMD basligini degistirir"),
+        (":open <dosya>", "Varsayilan programla acar"),
+        (":start <uygulama>", "Program baslatir"),
+        (":task", "Calisan python sureclerini listeler"),
+        (":port", "Dinlenen portlari listeler"),
+        (":ping <host>", "Ping atar"),
+        (":net", "Ag bilgilerini gosterir"),
+        (":download <url> <hedef>", "Dosya indirir"),
+        (":hash <dosya>", "SHA256 hash hesaplar"),
+        (":base64 <metin>", "Base64 kodlar"),
+        (":unbase64 <metin>", "Base64 cozer"),
+        (":json <dosya>", "JSON dosyasini okur"),
+        (":log", "Kurulum loglarini listeler"),
+        (":config", "SETQ config.json'u yazar"),
+        (":repair", "SETQ sistem dosyalarini tamir eder"),
+        (":backup", "SETQ dosyalarini yedekler"),
+        (":credits", "Yapimcilar"),
+        (":exit / :quit", "Shell'den cikar"),
+    ]
+    print()
+    cprint("  SETQ Shell Komutlari", C_BOLD + C_CYAN)
+    cprint("  " + "-" * 54, C_GRAY)
+    for cmd, desc in rows:
+        print(f"  {C_GREEN}{cmd:<42}{C_RESET} {desc}")
+    print()
+
+
+def cmd_calc(args):
+    if not args:
+        cprint("Kullanim: :calc <ifade>", C_YELLOW)
+        return
+    expr = " ".join(args)
+    try:
+        # Sadece guvenli karakterlere izin ver
+        allowed = set("0123456789+-*/().% ")
+        if any(c not in allowed for c in expr):
+            raise ValueError("Guvenli olmayan karakter")
+        result = eval(expr, {"__builtins__": {}}, {})
+        cprint(f"= {result}", C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_sys(args):
+    import platform
+    cprint(f"Sistem   : {platform.system()} {platform.release()}", C_CYAN)
+    cprint(f"Makine   : {platform.machine()}", C_CYAN)
+    cprint(f"Python   : {sys.version.split()[0]}", C_CYAN)
+    cprint(f"SETQ Root: {SETQ_ROOT}", C_CYAN)
+    cprint(f"Shell    : {os.path.abspath(__file__)}", C_CYAN)
+
+
+def cmd_whoami(args):
+    cprint(f"Kullanici: {os.getlogin() if hasattr(os, 'getlogin') else 'bilinmiyor'}", C_CYAN)
+    cprint(f"Home     : {os.path.expanduser('~')}", C_CYAN)
+
+
+def cmd_version(args):
+    cprint("SETQ Shell  v0.2", C_CYAN)
+    cprint("SETQ Core   0.1.0-alpha", C_CYAN)
+    cprint("Seta Studios / scpyedektr", C_GRAY)
+
+
+def cmd_tree(args):
+    root = args[0] if args else SETQ_ROOT
+    if not os.path.isdir(root):
+        cprint(f"Klasor yok: {root}", C_RED)
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        level = dirpath.replace(root, "").count(os.sep)
+        indent = "  " * level
+        cprint(f"{indent}{os.path.basename(dirpath)}/", C_CYAN)
+        for fn in filenames:
+            cprint(f"{indent}  {fn}", C_GRAY)
+
+
+def cmd_env(args):
+    if not args:
+        for k, v in os.environ.items():
+            print(f"  {k}={v}")
+        return
+    cprint(f"{args[0]} = {os.environ.get(args[0], '(yok)')}", C_CYAN)
+
+
+def cmd_alias(args, aliases):
+    if len(args) < 2:
+        cprint("Kullanim: :alias <ad> <komut...>", C_YELLOW)
+        return
+    name = args[0]
+    target = " ".join(args[1:])
+    aliases[name] = target
+    save_aliases(aliases)
+    cprint(f"Alias eklendi: {name} -> {target}", C_GREEN)
+
+
+def cmd_aliases(aliases):
+    if not aliases:
+        cprint("Alias yok.", C_GRAY)
+        return
+    for name, target in aliases.items():
+        print(f"  {C_GREEN}{name:<20}{C_RESET} = {target}")
+
+
+def cmd_unalias(args, aliases):
+    if not args or args[0] not in aliases:
+        cprint("Alias bulunamadi.", C_RED)
+        return
+    del aliases[args[0]]
+    save_aliases(aliases)
+    cprint(f"Alias silindi: {args[0]}", C_GREEN)
+
+
+def cmd_history(args):
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            lines = f.readlines()[-50:]
+        if not lines:
+            cprint("Gecmis bos.", C_GRAY)
+            return
+        for line in lines:
+            print("  " + line.rstrip())
+    except Exception:
+        cprint("Gecmis yok.", C_GRAY)
+
+
+def cmd_clear_history(args):
+    try:
+        open(HISTORY_FILE, "w").close()
+        cprint("Gecmis temizlendi.", C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_theme(args):
+    cprint("Tema degisikligi Windows CMD ayarlarindan yapilir. Ornek renkler:", C_GRAY)
+    cprint("  yesil, cyan, mor, sari, kirmizi", C_GREEN)
+
+
+def cmd_status(args):
+    cprint("SETQ Durum", C_BOLD + C_CYAN)
+    cprint(f"  Klasor    : {SETQ_ROOT}", C_CYAN)
+    cprint(f"  ete1.pyw  : {os.path.isfile(ETE1)}", C_CYAN)
+    cprint(f"  Shell     : {os.path.abspath(__file__)}", C_CYAN)
+
+
+def cmd_doctor(args):
+    cprint("SETQ Doctor — sistem saglik kontrolu", C_BOLD + C_CYAN)
+    checks = [
+        ("C:\\setq", os.path.isdir(SETQ_ROOT)),
+        ("C:\\setq\\system", os.path.isdir(os.path.join(SETQ_ROOT, "system"))),
+        ("C:\\setq\\system\\ete\\ete1.pyw", os.path.isfile(ETE1)),
+        ("C:\\setq\\content.pyw", os.path.isfile(os.path.join(SETQ_ROOT, "content.pyw"))),
+    ]
+    for name, ok in checks:
+        print(f"  {C_GREEN if ok else C_RED}{'OK ' if ok else 'FAIL'} {name}")
+
+
+def cmd_title(args):
+    if args:
+        os.system(f"title {' '.join(args)}")
+
+
+def cmd_open(args):
+    if not args:
+        cprint("Kullanim: :open <dosya>", C_YELLOW)
+        return
+    try:
+        os.startfile(args[0])
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_start(args):
+    if not args:
+        cprint("Kullanim: :start <uygulama>", C_YELLOW)
+        return
+    try:
+        subprocess.Popen(args)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_task(args):
+    try:
+        out = subprocess.check_output(
+            'tasklist /FI "IMAGENAME eq python.exe" /FO TABLE', shell=True
+        ).decode("utf-8", "ignore")
+        print(out)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_port(args):
+    try:
+        out = subprocess.check_output("netstat -an", shell=True).decode("utf-8", "ignore")
+        for line in out.splitlines():
+            if "LISTENING" in line:
+                print("  " + line.strip())
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_ping(args):
+    if not args:
+        cprint("Kullanim: :ping <host>", C_YELLOW)
+        return
+    subprocess.call(["ping", "-n", "4", args[0]])
+
+
+def cmd_net(args):
+    subprocess.call(["ipconfig"])
+
+
+def cmd_download(args):
+    if len(args) < 2:
+        cprint("Kullanim: :download <url> <hedef>", C_YELLOW)
+        return
+    import urllib.request
+    url, target = args[0], args[1]
+    try:
+        urllib.request.urlretrieve(url, target)
+        cprint(f"Indirildi: {target}", C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_hash(args):
+    if not args:
+        cprint("Kullanim: :hash <dosya>", C_YELLOW)
+        return
+    import hashlib
+    try:
+        h = hashlib.sha256()
+        with open(args[0], "rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                h.update(chunk)
+        cprint(h.hexdigest(), C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_base64(args):
+    import base64
+    text = " ".join(args)
+    cprint(base64.b64encode(text.encode()).decode(), C_GREEN)
+
+
+def cmd_unbase64(args):
+    import base64
+    text = " ".join(args)
+    try:
+        cprint(base64.b64decode(text).decode(), C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_json(args):
+    if not args:
+        cprint("Kullanim: :json <dosya>", C_YELLOW)
+        return
+    try:
+        with open(args[0], "r", encoding="utf-8") as f:
+            data = json.load(f)
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_log(args):
+    log_dir = r"C:\setq"
+    for fn in os.listdir(log_dir):
+        if fn.endswith(".txt"):
+            cprint(f"  {fn}", C_CYAN)
+
+
+def cmd_config(args):
+    p = r"C:\setq\system\config.json"
+    if os.path.isfile(p):
+        with open(p, "r", encoding="utf-8") as f:
+            print(f.read())
+    else:
+        cprint("config.json yok.", C_RED)
+
+
+def cmd_repair(args):
+    cprint("SETQ tamiri baslatildi...", C_CYAN)
+    cprint("  (Bu demo surumde tamir elle yapilir)", C_GRAY)
+
+
+def cmd_backup(args):
+    import shutil
+    target = r"C:\setq_backup"
+    try:
+        if os.path.isdir(target):
+            shutil.rmtree(target)
+        shutil.copytree(SETQ_ROOT, target)
+        cprint(f"Yedek alindi: {target}", C_GREEN)
+    except Exception as exc:
+        cprint(f"Hata: {exc}", C_RED)
+
+
+def cmd_credits(args):
+    cprint("SETQ — Seta Studios", C_CYAN)
+    cprint("Gelistirici: scpyedektr", C_CYAN)
+    cprint("Dil: Python tabanli, kendi shell'i ile", C_GRAY)
+
+
+def dispatch(line, aliases):
+    if not line.strip():
+        return "continue"
+
+    # Alias kontrolu
+    parts = shlex.split(line, posix=False)
+    if parts and parts[0] in aliases:
+        new_line = aliases[parts[0]] + " " + " ".join(parts[1:])
+        parts = shlex.split(new_line, posix=False)
+        line = new_line
+
+    if not parts:
+        return "continue"
+
+    cmd = parts[0].lower()
+    args = parts[1:]
+
+    if cmd in (":exit", ":quit", "exit", "quit"):
+        return "exit"
+
+    # :setq open ...
+    if cmd == ":setq" and args:
+        sub = args[0].lower()
+        if sub == "open":
+            cmd_open(args[1:])
+            return "continue"
+
+    handlers = {
+        ":run": cmd_run,
+        ":cd": cmd_cd,
+        ":ls": cmd_ls,
+        ":cat": cmd_cat,
+        ":echo": cmd_echo,
+        ":clear": cmd_clear,
+        ":cls": cmd_clear,
+        ":help": cmd_help,
+        ":calc": cmd_calc,
+        ":sys": cmd_sys,
+        ":whoami": cmd_whoami,
+        ":version": cmd_version,
+        ":tree": cmd_tree,
+        ":env": cmd_env,
+        ":aliases": lambda a: cmd_aliases(aliases),
+        ":alias": lambda a: cmd_alias(a, aliases),
+        ":unalias": lambda a: cmd_unalias(a, aliases),
+        ":history": cmd_history,
+        ":clear-history": cmd_clear_history,
+        ":theme": cmd_theme,
+        ":status": cmd_status,
+        ":doctor": cmd_doctor,
+        ":title": cmd_title,
+        ":open": cmd_open,
+        ":start": cmd_start,
+        ":task": cmd_task,
+        ":port": cmd_port,
+        ":ping": cmd_ping,
+        ":net": cmd_net,
+        ":download": cmd_download,
+        ":hash": cmd_hash,
+        ":base64": cmd_base64,
+        ":unbase64": cmd_unbase64,
+        ":json": cmd_json,
+        ":log": cmd_log,
+        ":config": cmd_config,
+        ":repair": cmd_repair,
+        ":backup": cmd_backup,
+        ":credits": cmd_credits,
+        ":time": lambda a: print(time.strftime("%H:%M:%S")),
+        ":date": lambda a: print(time.strftime("%Y-%m-%d")),
+    }
+
+    if cmd in handlers:
+        try:
+            handlers[cmd](args)
+        except Exception as exc:
+            cprint(f"Komut hatasi: {exc}", C_RED)
+        return "continue"
+
+    # Bilinmeyen komut
+    cprint(f"Bilinmeyen komut: {cmd}", C_RED)
+    cprint("  :help yazarak komutlari gorebilirsin.", C_GRAY)
+    return "continue"
+
+
+def main():
+    ensure_console = None
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            u32 = ctypes.windll.user32
+            if not k32.GetConsoleWindow():
+                k32.AllocConsole()
+            hwnd = k32.GetConsoleWindow()
+            if hwnd:
+                u32.ShowWindow(hwnd, 5)
+                u32.SetForegroundWindow(hwnd)
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+            sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+            sys.stdin = open("CONIN$", "r", encoding="utf-8", buffering=1)
+        except Exception:
+            pass
+
+    os.system("title SETQ Shell")
+    os.system("cls")
+
+    banner()
+    aliases = load_aliases()
+
+    # Baslangicta verilen args'lar varsa calistir
+    if len(sys.argv) > 1:
+        line = " ".join(sys.argv[1:])
+        append_history(line)
+        dispatch(line, aliases)
+
+    while True:
+        try:
+            prompt = f"{C_GREEN}setq{C_RESET} {C_CYAN}>{C_RESET} "
+            line = input(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
+        if not line:
+            continue
+
+        append_history(line)
+        result = dispatch(line, aliases)
+        if result == "exit":
+            break
+
+    cprint("SETQ Shell kapatiliyor. Iyi calismalar!", C_CYAN)
+
+
+if __name__ == "__main__":
+    main()
 '''
-    return fallback
+
+    with open(SHELL_PYW, "w", encoding="utf-8", newline="\n") as f:
+        f.write(shell_code)
+
+    # setq.cmd (PATH'e eklenecek)
+    cmd_code = (
+        "@echo off\r\n"
+        "pythonw \"%~dp0setq-shell.pyw\" %*\r\n"
+    )
+    with open(SHELL_CMD, "w", encoding="utf-8", newline="") as f:
+        f.write(cmd_code)
+
+    # PATH'e ekle (HKCU\\Environment)
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, "Environment", 0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as k:
+            try:
+                current_path, _ = winreg.QueryValueEx(k, "Path")
+            except FileNotFoundError:
+                current_path = ""
+
+            if SETQ_ROOT.lower() not in current_path.lower():
+                new_path = current_path + ";" + SETQ_ROOT if current_path else SETQ_ROOT
+                winreg.SetValueEx(k, "Path", 0, winreg.REG_EXPAND_SZ, new_path)
+                cprint(f"PATH'e eklendi: {SETQ_ROOT}", "92")
+    except Exception as exc:
+        print(color(f"PATH uyarisi: {exc}", "93"))
 
 
 def install_ete1_and_launch() -> None:
-    # Klasoru olustur
     os.makedirs(ETE_DIR, exist_ok=True)
-
-    # setq1 kodunu indir
     code_text = fetch_setq1_code()
+    with open(ETE1_PYW, "w", encoding="utf-8", newline="\n") as f:
+        f.write(code_text)
 
-    # ete1.pyw dosyasina yaz
-    with open(ETE1_PYW, "w", encoding="utf-8", newline="\n") as file_handle:
-        file_handle.write(code_text)
-
-    print()
     print(color(f"Created: {ETE1_PYW}", "92"))
-    print(color("Launching ete1.pyw ...", "96"))
-    time.sleep(0.8)
 
-    # ete1.pyw dosyasini baslat
-    python_exe = sys.executable
-    if python_exe.lower().endswith("pythonw.exe"):
-        candidate = os.path.join(os.path.dirname(python_exe), "python.exe")
-        if os.path.isfile(candidate):
-            python_exe = candidate
+    # .setq iliskilendirme
+    register_setq_file_association()
 
-    try:
-        subprocess.Popen([python_exe, ETE1_PYW], cwd=ETE_DIR)
-    except Exception as exc:
-        print(color(f"Launch error: {exc}", "91"))
-        time.sleep(2)
+    # SETQ Shell olustur
+    create_setq_shell_launcher()
+
+    print(color("Launching SETQ Shell...", "96"))
+    time.sleep(1)
+
+    # Shell'i baslat
+    runner = sys.executable
+    if runner.lower().endswith("pythonw.exe"):
+        cand = os.path.join(os.path.dirname(runner), "python.exe")
+        if os.path.isfile(cand):
+            runner = cand
+
+    subprocess.Popen([runner, SHELL_PYW], cwd=SETQ_ROOT)
 
 
-# ---------------------------------------------------------------------------
-# ANA AKIS
-# ---------------------------------------------------------------------------
 def main() -> None:
     ensure_console_window()
     enable_windows_ansi()
 
     try:
-        os.system("title SETQ Installer")
+        os.system("title SETQ Installer v2")
         os.system("cls")
     except Exception:
         pass
 
-    # 1. Y / N sorusu
     ask_install_question()
 
-    # 2. Ilerleme cubugu (%0 -> %100)
     hide_cursor()
     print()
     time.sleep(0.25)
 
     total_steps = 10
-    # Baslangic %0 gorunumu
     draw_progress_screen(0, 0, total_steps)
     time.sleep(0.35)
 
     for step in range(1, total_steps + 1):
-        percent = step * 10
-        draw_progress_screen(percent, step, total_steps)
+        draw_progress_screen(step * 10, step, total_steps)
         time.sleep(0.38)
 
     show_cursor()
@@ -352,11 +1006,10 @@ def main() -> None:
     print()
     print(color("Progress complete. Writing SETQ system files...", "92"))
 
-    # 3. C:\setq\system\ete\ete1.pyw olustur ve calistir
     install_ete1_and_launch()
 
-    print(color("SETQ Installer finished. Closing in 2 seconds...", "90"))
-    time.sleep(2.0)
+    print(color("SETQ Installer finished. Closing...", "90"))
+    time.sleep(1.5)
     sys.exit(0)
 
 
